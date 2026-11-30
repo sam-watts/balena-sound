@@ -9,13 +9,14 @@
 # are not frame aligned (Rust's stdout is line buffered, so it splits binary PCM at
 # arbitrary 0x0A bytes).
 #
-# dd with iflag=fullblock only ever writes whole 3528-byte blocks: one 20 ms chunk at
-# 44100:16:2, a multiple of the 4-byte frame, and under PIPE_BUF so each write is
-# atomic. snapserver then reads a whole aligned chunk or nothing.
+# pcm-meter only ever writes whole 3528-byte blocks: one 20 ms chunk at 44100:16:2, a
+# multiple of the 4-byte frame, and under PIPE_BUF so each write is atomic. snapserver
+# then reads a whole aligned chunk or nothing. It also logs "[meter]" lines for
+# dropouts on this side (librespot stalls, the pipe to snapserver running dry).
 set -o pipefail
 
 # snapserver kills only this script's PID when it restarts the source, which would
 # leave the previous librespot running and advertising a second Spotify device.
 pkill -x librespot 2>/dev/null || true
 
-/usr/bin/librespot "$@" | dd bs=3528 iflag=fullblock status=none
+/usr/bin/librespot "$@" | /usr/bin/pcm-meter

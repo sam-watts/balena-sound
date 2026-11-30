@@ -39,6 +39,12 @@ if [[ -n "$SOUND_DIRECT" ]]; then
   SOUND_SNAPCLIENT_SOUNDCARD=${SOUND_SNAPCLIENT_SOUNDCARD:-sysdefault:CARD=dac}
   SOUNDCARD_ARGS=(--player alsa --soundcard "$SOUND_SNAPCLIENT_SOUNDCARD")
   echo "- Direct mode: playing to ALSA device $SOUND_SNAPCLIENT_SOUNDCARD"
+  # Dropout instrumentation: "[alsa]" lines in this container's log. Off with
+  # SOUND_ALSA_WATCH=0; card status dir overridable for cards not called "dac".
+  if [[ "${SOUND_ALSA_WATCH:-1}" != "0" && -x /usr/bin/alsa-watch ]]; then
+    pkill -x alsa-watch 2>/dev/null || true
+    /usr/bin/alsa-watch "${SOUND_ALSA_WATCH_DIR:-/proc/asound/dac/pcm0p/sub0}" &
+  fi
 fi
 LOGFILTER=${SOUND_SNAPCLIENT_LOGFILTER:-*:error}
 

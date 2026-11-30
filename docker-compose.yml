@@ -71,8 +71,10 @@ services:
     restart: on-failure
     network_mode: host
     privileged: true
+    # Host PIDs so alsa-watch can name the processes using the CPU at a dropout.
+    pid: host
     environment:
       PULSE_SERVER: tcp:localhost:4317
       SOUND_SUPERVISOR: localhost:80
       SOUND_DIRECT: "1"
-      SOUND_SNAPCLIENT_LOGFILTER: "*:notice"
+      SOUND_SNAPCLIENT_LOGFILTER: "*:info"

@@ -25,6 +25,9 @@ RUN cargo install librespot --version "${LIBRESPOT_VERSION}" \
       --features pulseaudio-backend,rustls-tls-native-roots,with-libmdns \
       --locked --root /usr/local
 
+COPY pcm-meter.c /tmp/
+RUN gcc -O2 -Wall -o /usr/local/bin/pcm-meter /tmp/pcm-meter.c
+
 # hadolint ignore=DL3006
 FROM balenalib/%%BALENA_ARCH%%-debian:bookworm-run
 
@@ -33,6 +36,7 @@ FROM balenalib/%%BALENA_ARCH%%-debian:bookworm-run
 RUN install_packages snapserver libpulse0 ca-certificates curl iproute2 bash procps
 
 COPY --from=build /usr/local/bin/librespot /usr/bin/librespot
+COPY --from=build /usr/local/bin/pcm-meter /usr/bin/pcm-meter
 
 WORKDIR /usr/src
 COPY start.sh librespot-aligned.sh ./
