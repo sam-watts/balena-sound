@@ -113,7 +113,7 @@ static int read_procs(struct proc *out, int max) {
   if (!d) return 0;
   struct dirent *e;
   int n = 0;
-  char path[64], buf[512];
+  char path[300], buf[512];
   while ((e = readdir(d)) && n < max) {
     if (!isdigit((unsigned char)e->d_name[0])) continue;
     snprintf(path, sizeof path, "/proc/%s/stat", e->d_name);
@@ -167,14 +167,17 @@ static const char *context(double t, int with_top) {
   static char buf[256];
   char top[160] = "";
   if (with_top && t - last_ctx > 2000) { top_procs(top, sizeof top); last_ctx = t; }
-  snprintf(buf, sizeof buf, "| cpu %.0f%% (sys %.0f%% irq %.0f%%) psi10 %.1f%s%s", cpu_busy,
-           cpu_sys, cpu_sirq, psi_avg10(), top[0] ? " top: " : "", top);
+  char psi[32] = "";
+  double p = psi_avg10();
+  if (p >= 0) snprintf(psi, sizeof psi, " psi10 %.1f", p);
+  snprintf(buf, sizeof buf, "| cpu %.0f%% (sys %.0f%% irq %.0f%%)%s%s%s", cpu_busy, cpu_sys,
+           cpu_sirq, psi, top[0] ? " top: " : "", top);
   return buf;
 }
 
 int main(int argc, char **argv) {
   const char *dir = argc > 1 ? argv[1] : "/proc/asound/dac/pcm0p/sub0";
-  char status_path[256], params_path[256];
+  char status_path[384], params_path[384];
   snprintf(status_path, sizeof status_path, "%s/status", dir);
   snprintf(params_path, sizeof params_path, "%s/hw_params", dir);
 
@@ -183,7 +186,7 @@ int main(int argc, char **argv) {
   long rate = 44100, buffer = 0, period = 0;
   double fpms = 44.1; /* frames per ms */
 
-  int is_open = 0;
+  int is_open = 0, have_params = 0;
   long last_hw = -1;
   double hw_moved = 0;
   int hwstall = 0;
@@ -232,18 +235,25 @@ int main(int argc, char **argv) {
 
     if (!is_open) {
       is_open = 1;
+      have_params = 0;
+      logmsg("OPEN card opened");
+      strcpy(prev_trigger, trigger);
+      last_hw = hw;
+      hw_moved = t;
+    }
+
+    /* hw_params are only set once the PCM leaves OPEN (SETUP/PREPARED/RUNNING). */
+    if (!have_params && strcmp(state, "OPEN") != 0) {
       char p[512];
-      if (read_file(params_path, p, sizeof p) > 0) {
+      if (read_file(params_path, p, sizeof p) > 0 && field(p, "buffer_size") > 0) {
+        have_params = 1;
         rate = field(p, "rate");
         buffer = field(p, "buffer_size");
         period = field(p, "period_size");
         if (rate > 0) fpms = rate / 1000.0;
+        logmsg("PARAMS rate %ld, buffer %ld frames (%.0f ms), period %ld frames (%.0f ms)",
+               rate, buffer, buffer / fpms, period, period / fpms);
       }
-      logmsg("OPEN card opened: rate %ld, buffer %ld frames (%.0f ms), period %ld (%.0f ms)",
-             rate, buffer, buffer / fpms, period, period / fpms);
-      strcpy(prev_trigger, trigger);
-      last_hw = hw;
-      hw_moved = t;
     }
 
     if (strcmp(state, prev_state) != 0) {
