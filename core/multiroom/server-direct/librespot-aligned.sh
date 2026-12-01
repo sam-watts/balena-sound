@@ -20,4 +20,6 @@ set -o pipefail
 # leave the previous librespot running and advertising a second Spotify device.
 pkill -x librespot 2>/dev/null || true
 
-/usr/bin/librespot "$@" | /usr/bin/pcm-meter
+# libftz: flush denormal floats to zero. On a Pi Zero they trap to the kernel and,
+# on quiet passages, made librespot fall to ~0.45x real time (see ftz.c).
+LD_PRELOAD=/usr/lib/libftz.so /usr/bin/librespot "$@" | /usr/bin/pcm-meter
