@@ -11,8 +11,9 @@
 #
 # pcm-meter only ever writes whole 3528-byte blocks: one 20 ms chunk at 44100:16:2, a
 # multiple of the 4-byte frame, and under PIPE_BUF so each write is atomic. snapserver
-# then reads a whole aligned chunk or nothing. It also logs "[meter]" lines for
-# dropouts on this side (librespot stalls, the pipe to snapserver running dry).
+# then reads a whole aligned chunk or nothing. After a skip or seek it primes 1 s
+# (PCM_METER_PRIME_MS) before resuming, so librespot's slow restart is one clean
+# pause rather than a garble, and it logs "[meter]" lines for dropouts on this side.
 set -o pipefail
 
 # snapserver kills only this script's PID when it restarts the source, which would

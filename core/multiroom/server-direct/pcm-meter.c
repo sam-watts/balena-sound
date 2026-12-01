@@ -1,24 +1,30 @@
 /*
- * pcm-meter: frame-aligning pass-through between librespot and snapserver, with
+ * pcm-meter: frame-aligning jitter buffer between librespot and snapserver, with
  * instrumentation for dropouts.
  *
  *   librespot --backend pipe | pcm-meter | (stdout pipe) snapserver process://
  *
- * Alignment (what `dd bs=3528 iflag=fullblock` did): only whole 3528-byte blocks are
- * written (one 20 ms snapserver chunk at 44100:16:2, under PIPE_BUF so each write is
- * atomic). snapserver 0.26 zero-pads a partially read chunk, which misaligns every
- * later sample if the partial read ended mid-frame.
+ * Alignment: only whole 3528-byte blocks are written (one 20 ms snapserver chunk at
+ * 44100:16:2, under PIPE_BUF so each write is atomic, even non-blocking). snapserver
+ * 0.26 zero-pads a partially read chunk, which misaligns every later sample if the
+ * partial read ended mid-frame.
  *
- * Instrumentation, logged as "[meter] ..." lines to the container log (snapserver's
- * stdout, i.e. /proc/1/fd/1, because our own stdout is the PCM pipe):
- *   STALL    librespot produced nothing for >= STALL_MS while a track was flowing
- *   LOW      the pipe into snapserver fell under LOW_BYTES (40 ms of audio);
- *            logged when it starts and when it recovers
- *   DRY      that pipe was empty: snapserver reads nothing and pads silence there,
- *            which is an audible gap. Normal for a moment after a skip or pause,
- *            a dropout mid-track.
+ * Priming: after a skip or seek, librespot restarts the stream from the network and,
+ * on a Pi Zero, at first delivers it slower than real time (measured: ~0.7 s of audio
+ * in 2.7 s). Passed straight through, snapserver pads every gap with silence and the
+ * result is a garble of fragments for 1-5 s. So when the pipe into snapserver runs
+ * dry, pcm-meter holds the output until PCM_METER_PRIME_MS (default 1000) of audio is
+ * buffered and then releases it continuously: one clean pause instead of a garble.
+ * In steady playback it passes audio straight through (it reads only while its
+ * buffer is nearly empty), so it adds no latency to skips or pauses.
+ *
+ * Logged as "[meter] ..." lines to the container log (snapserver's stdout, i.e.
+ * /proc/1/fd/1, because our own stdout is the PCM pipe). One line per event, not per
+ * dry moment: on a Pi Zero, log volume itself costs CPU (containerd copies it).
+ *   GAP      the pipe into snapserver ran dry while audio was flowing: snapserver
+ *            pads silence. Logged when it ends, with how long and how it resumed.
  *   SILENCE  librespot itself output a run of digital silence inside the stream
- *   START/STOP  audio started or stopped flowing (play, pause, skip)
+ *   START/STOP  audio started or stopped flowing (play, pause)
  *   STATS    summary every STATS_S seconds while audio flows
  *
  * Playback state: "playing" or "idle" is written to $PCM_METER_STATE_FILE (if set) on
@@ -41,10 +47,9 @@
 
 #define BLOCK 3528              /* 20 ms at 44100 Hz, 16 bit, stereo */
 #define BYTES_PER_MS 176.4
+#define RING_BLOCKS 250         /* 5 s: room for any prime */
 #define POLL_MS 5
-#define STALL_MS 100
-#define LOW_BYTES (2 * BLOCK)   /* 40 ms */
-#define IDLE_MS 1500            /* no input for this long: playback stopped */
+#define IDLE_MS 1500            /* no input for this long (while wanted): stopped */
 #define SILENT_LEVEL 4          /* |sample| at or under this is silence */
 #define SILENCE_MIN_BLOCKS 3    /* 60 ms */
 #define STATS_S 30
@@ -98,18 +103,13 @@ static int block_silent(const unsigned char *b) {
   return 1;
 }
 
-static int write_all(const unsigned char *p, size_t n) {
-  while (n > 0) {
-    ssize_t w = write(STDOUT_FILENO, p, n);
-    if (w < 0) {
-      if (errno == EINTR) continue;
-      return -1;
-    }
-    p += w;
-    n -= (size_t)w;
-  }
-  return 0;
-}
+/* Ring of whole blocks. rd and scan always sit on block boundaries and RING is a
+ * multiple of BLOCK, so a block never straddles the wrap. */
+#define RING (RING_BLOCKS * BLOCK)
+static unsigned char ring[RING];
+static size_t rd, wr, len; /* byte offsets / bytes buffered */
+static size_t scan;        /* next block to check for silence */
+static size_t unscanned;   /* bytes after scan */
 
 int main(void) {
   logf = fopen("/proc/1/fd/1", "w");
@@ -119,98 +119,118 @@ int main(void) {
   if (state_file && !*state_file) state_file = NULL;
   write_state("idle");
 
+  const char *pe = getenv("PCM_METER_PRIME_MS");
+  long prime_ms = pe && *pe ? strtol(pe, NULL, 10) : 1000;
+  if (prime_ms < 0) prime_ms = 0;
+  size_t prime_bytes = (size_t)(prime_ms / 20) * BLOCK;
+  if (prime_bytes > RING - 2 * BLOCK) prime_bytes = RING - 2 * BLOCK;
+
+  int fl = fcntl(STDOUT_FILENO, F_GETFL);
+  fcntl(STDOUT_FILENO, F_SETFL, fl | O_NONBLOCK);
   int pipe_sz = fcntl(STDOUT_FILENO, F_GETPIPE_SZ);
-  logmsg("ready: block %d bytes, output pipe %d bytes (%.0f ms)", BLOCK, pipe_sz,
-         pipe_sz > 0 ? pipe_sz / BYTES_PER_MS : 0.0);
+  logmsg("ready: output pipe %.0f ms, prime %ld ms after a gap", pipe_sz / BYTES_PER_MS,
+         (long)(prime_bytes / BYTES_PER_MS));
 
-  static unsigned char buf[BLOCK * 16];
-  size_t have = 0;
-
-  int flowing = 0;              /* audio has been arriving */
-  double last_in = 0;           /* time of last input */
+  int in_open = 1;
+  int flowing = 0;        /* audio has been arriving */
+  int priming = 1;        /* holding output until prime_bytes are buffered */
+  double last_in = 0;     /* last input, or last time we were not asking for input */
   double flow_start = 0;
   unsigned long long flow_bytes = 0;
 
-  /* pipe-level episodes */
-  int low = 0, dry = 0;
-  double low_since = 0, dry_since = 0;
-  int low_min = 0;
-
-  /* silence run inside the stream */
+  int gap = 0;            /* pipe to snapserver is empty while flowing */
+  double gap_since = 0;
   long silent_run = 0;
 
-  /* stats window */
   double stats_t = now_ms();
   unsigned long long win_bytes = 0;
-  double win_max_gap = 0;
   int win_min_fill = 1 << 30;
-  long win_stalls = 0, win_low = 0, win_dry = 0, win_silences = 0;
-
-  struct pollfd pfd = {.fd = STDIN_FILENO, .events = POLLIN};
+  long win_gaps = 0, win_silences = 0;
+  double win_gap_ms = 0;
 
   for (;;) {
-    int pr = poll(&pfd, 1, POLL_MS);
     double t = now_ms();
+    int fill = flowing ? out_fill() : -1;
 
-    /* Pipe into snapserver, sampled every POLL_MS while audio flows. */
-    if (flowing) {
-      int fill = out_fill();
-      if (fill >= 0) {
-        if (fill < win_min_fill) win_min_fill = fill;
-        if (fill < LOW_BYTES) {
-          if (!low) {
-            low = 1; low_since = t; low_min = fill;
-            logmsg("LOW pipe to snapserver under %.0f ms (%.0f ms queued)",
-                   LOW_BYTES / BYTES_PER_MS, fill / BYTES_PER_MS);
-          }
-          if (fill < low_min) low_min = fill;
-        } else if (low && fill >= 2 * LOW_BYTES) { /* hysteresis: no flapping */
-          low = 0; win_low++;
-          logmsg("LOW ended after %.0f ms (min %.0f ms queued)", t - low_since,
-                 low_min / BYTES_PER_MS);
-        }
-        if (fill == 0) {
-          if (!dry) {
-            dry = 1; dry_since = t;
-            logmsg("DRY pipe to snapserver empty: snapserver pads silence until audio resumes");
-          }
-        } else if (dry && fill >= LOW_BYTES) {
-          dry = 0; win_dry++;
-          logmsg("DRY ended: %.0f ms gap in the audio  <-- DROPOUT (unless a skip)", t - dry_since);
-        }
+    /* Gap: the pipe to snapserver is empty while audio flows (and not at a stop). */
+    if (flowing && fill >= 0) {
+      if (fill < win_min_fill) win_min_fill = fill;
+      if (fill == 0 && len < BLOCK && !gap) {
+        gap = 1;
+        gap_since = t;
+        if (prime_bytes && !priming) priming = 1;
       }
     }
 
-    if (pr > 0 && (pfd.revents & (POLLIN | POLLHUP))) {
-      ssize_t r = read(STDIN_FILENO, buf + have, sizeof buf - have);
-      if (r < 0 && errno == EINTR) continue;
-      if (r <= 0) break; /* librespot exited */
+    /* Release: enough buffered, or input ended / stopped (play what is left). */
+    if (priming && (len >= prime_bytes || len >= RING - 2 * BLOCK ||
+                    ((!in_open || !flowing) && len > 0))) {
+      priming = 0;
+    }
 
-      double gap = last_in > 0 ? t - last_in : 0;
+    /* Output: whole blocks while not priming. */
+    while (!priming && len >= BLOCK) {
+      ssize_t w = write(STDOUT_FILENO, ring + rd, BLOCK);
+      if (w < 0) {
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN) break;
+        goto out; /* snapserver went away */
+      }
+      rd = (rd + BLOCK) % RING;
+      len -= BLOCK;
+      if (gap) {
+        gap = 0;
+        win_gaps++;
+        win_gap_ms += t - gap_since;
+        logmsg("GAP %.0f ms of silence (pipe to snapserver ran dry), resumed with %.0f ms "
+               "buffered%s", t - gap_since, (len + BLOCK) / BYTES_PER_MS,
+               prime_bytes ? " after priming" : "");
+      }
+    }
+
+    if (!in_open && len < BLOCK) break; /* drained */
+
+    /* Input: freely while priming (up to the ring), else only to keep a block or two
+     * ready, so librespot is held back by the pipe exactly as without pcm-meter. */
+    size_t want_max = priming ? RING - BLOCK : 2 * BLOCK;
+    int want_in = in_open && len < want_max;
+    if (!want_in) last_in = t;
+
+    struct pollfd pfd[2] = {
+        {.fd = STDIN_FILENO, .events = want_in ? POLLIN : 0},
+        {.fd = STDOUT_FILENO, .events = (!priming && len >= BLOCK) ? POLLOUT : 0},
+    };
+    int pr = poll(pfd, 2, POLL_MS);
+    t = now_ms();
+    if (pr < 0 && errno != EINTR) break;
+
+    if (want_in && (pfd[0].revents & (POLLIN | POLLHUP))) {
+      size_t room = want_max - len; /* never buffer more than we asked for */
+      size_t span = RING - wr;
+      if (span > room) span = room;
+      ssize_t r = read(STDIN_FILENO, ring + wr, span);
+      if (r < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+      if (r <= 0) {
+        in_open = 0; /* librespot exited: drain what we have, then exit */
+        continue;
+      }
       if (!flowing) {
         flowing = 1;
         write_state("playing");
         flow_start = t;
         flow_bytes = 0;
         logmsg("START audio flowing%s", last_in > 0 ? "" : " (first)");
-        if (last_in > 0) logmsg("      (after %.1f s without input)", gap / 1000);
-      } else {
-        if (gap > win_max_gap) win_max_gap = gap;
-        if (gap >= STALL_MS) {
-          int fill = out_fill();
-          win_stalls++;
-          logmsg("STALL librespot silent for %.0f ms mid-stream (pipe to snapserver then %.0f ms)",
-                 gap, fill >= 0 ? fill / BYTES_PER_MS : -1.0);
-        }
       }
       last_in = t;
-      have += (size_t)r;
+      wr = (wr + (size_t)r) % RING;
+      len += (size_t)r;
       flow_bytes += (unsigned long long)r;
       win_bytes += (unsigned long long)r;
 
-      size_t whole = have - have % BLOCK;
-      for (size_t off = 0; off < whole; off += BLOCK) {
-        if (block_silent(buf + off)) {
+      /* Silence detection on each newly completed block. */
+      unscanned += (size_t)r;
+      while (unscanned >= BLOCK) {
+        if (block_silent(ring + scan)) {
           silent_run++;
         } else {
           if (silent_run >= SILENCE_MIN_BLOCKS) {
@@ -220,34 +240,34 @@ int main(void) {
           }
           silent_run = 0;
         }
+        scan = (scan + BLOCK) % RING;
+        unscanned -= BLOCK;
       }
-      if (whole && write_all(buf, whole) < 0) break; /* snapserver went away */
-      memmove(buf, buf + whole, have - whole);
-      have -= whole;
-      /* Time blocked on a full output pipe is backpressure, not librespot stalling. */
-      last_in = now_ms();
     } else if (flowing && t - last_in >= IDLE_MS) {
       flowing = 0;
+      gap = 0;
       write_state("idle");
       double secs = (last_in - flow_start) / 1000;
       logmsg("STOP audio stopped (%.1f s flowed, librespot rate %.2fx realtime)", secs,
              secs > 0 ? flow_bytes / BYTES_PER_MS / (last_in - flow_start) : 0.0);
-      low = 0;
-      dry = 0;
+      if (prime_bytes) priming = 1; /* the next start primes too */
     }
 
     if (t - stats_t >= STATS_S * 1000.0) {
       if (win_bytes > 0)
-        logmsg("STATS %ds: in %.1f s audio, max input gap %.0f ms, min pipe %.0f ms, "
-               "stalls %ld, low %ld, dry %ld, silences %ld",
-               STATS_S, win_bytes / BYTES_PER_MS / 1000, win_max_gap,
-               win_min_fill == (1 << 30) ? -1.0 : win_min_fill / BYTES_PER_MS,
-               win_stalls, win_low, win_dry, win_silences);
+        logmsg("STATS %ds: in %.1f s audio, min pipe %.0f ms, gaps %ld (%.0f ms silent), "
+               "silences %ld",
+               STATS_S, win_bytes / BYTES_PER_MS / 1000,
+               win_min_fill == (1 << 30) ? -1.0 : win_min_fill / BYTES_PER_MS, win_gaps,
+               win_gap_ms, win_silences);
       stats_t = t;
-      win_bytes = 0; win_max_gap = 0; win_min_fill = 1 << 30;
-      win_stalls = win_low = win_dry = win_silences = 0;
+      win_bytes = 0;
+      win_min_fill = 1 << 30;
+      win_gaps = win_silences = 0;
+      win_gap_ms = 0;
     }
   }
+out:
   write_state("idle");
   logmsg("exit: input closed or snapserver gone");
   return 0;

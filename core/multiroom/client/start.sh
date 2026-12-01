@@ -47,7 +47,8 @@ if [[ -n "$SOUND_DIRECT" ]]; then
   # SOUND_ALSA_WATCH=0; card status dir overridable for cards not called "dac".
   if [[ "${SOUND_ALSA_WATCH:-1}" != "0" && -x /usr/bin/alsa-watch ]]; then
     pkill -x alsa-watch 2>/dev/null || true
-    /usr/bin/alsa-watch "${SOUND_ALSA_WATCH_DIR:-/proc/asound/dac/pcm0p/sub0}" &
+    # Lowest priority: it must never compete with the audio path (skips are CPU-bound).
+    nice -n 19 /usr/bin/alsa-watch "${SOUND_ALSA_WATCH_DIR:-/proc/asound/dac/pcm0p/sub0}" &
   fi
 fi
 LOGFILTER=${SOUND_SNAPCLIENT_LOGFILTER:-*:error}

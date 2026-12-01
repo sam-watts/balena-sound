@@ -82,4 +82,5 @@ services:
       PULSE_SERVER: tcp:localhost:4317
       SOUND_SUPERVISOR: localhost:80
       SOUND_DIRECT: "1"
-      SOUND_SNAPCLIENT_LOGFILTER: "*:info"
+      # notice, not info: on a Pi Zero log volume costs CPU (containerd copies it).
+      SOUND_SNAPCLIENT_LOGFILTER: "*:notice"
