@@ -22,6 +22,7 @@ export const constants = {
   // Direct mode: sources write straight into snapserver and snapclient plays
   // straight to the hardware sink, with no loopbacks. For single-core devices.
   direct: checkBool(process.env.SOUND_DIRECT),
+  keepBootSplash: checkBool(process.env.SOUND_KEEP_BOOT_SPLASH),
   balenaDeviceType: deviceType,
   multiroom: {
     master: process.env.SOUND_MULTIROOM_MASTER,

@@ -1,5 +1,6 @@
 import * as cote from 'cote'
 import { promises as fs } from 'fs'
+import { execFile } from 'child_process'
 import BalenaAudio from 'balena-audio'
 import SoundAPI from './SoundAPI'
 import SoundConfig from './SoundConfig'
@@ -233,7 +234,22 @@ const fleetPublisher: cote.Publisher = new cote.Publisher({ name: 'balenaSound p
 const fleetSubscriber: cote.Subscriber = new cote.Subscriber({ name: 'balenaSound subscriber' }, discoveryOptions)
 
 init()
+// balenaOS keeps its boot splash (plymouthd) running after boot, drawing to a screen
+// a speaker never has: on a Pi Zero that was ~5% of the CPU, continuously. Stop it
+// through systemd on the host (this container has the dbus feature label). Runs on
+// every start, so it also covers the daily reboot. SOUND_KEEP_BOOT_SPLASH=1 keeps it.
+function stopBootSplash(): void {
+  if (constants.keepBootSplash) return
+  execFile('dbus-send', ['--system', '--print-reply', '--dest=org.freedesktop.systemd1',
+    '/org/freedesktop/systemd1', 'org.freedesktop.systemd1.Manager.StopUnit',
+    'string:plymouth-start.service', 'string:replace'], { timeout: 10000 }, (error) => {
+    if (error) console.log(`Could not stop the boot splash: ${error.message.trim()}`)
+    else console.log('Stopped the boot splash (plymouth): it only costs CPU on a speaker')
+  })
+}
+
 async function init() {
+  stopBootSplash()
   await soundAPI.listen(constants.port)
   await audioBlock.listen()
   await audioBlock.setVolume(constants.volume)
