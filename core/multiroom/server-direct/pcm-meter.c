@@ -20,6 +20,11 @@
  *   SILENCE  librespot itself output a run of digital silence inside the stream
  *   START/STOP  audio started or stopped flowing (play, pause, skip)
  *   STATS    summary every STATS_S seconds while audio flows
+ *
+ * Playback state: "playing" or "idle" is written to $PCM_METER_STATE_FILE (if set) on
+ * each START/STOP, for the sound-supervisor's master election. Only on transitions,
+ * so it costs nothing while playing. Polling snapserver's JSON-RPC every 4 s for this
+ * instead made snapclient hard-resync (audible jumps) on a Pi Zero.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -45,6 +50,18 @@
 #define STATS_S 30
 
 static FILE *logf;
+static const char *state_file;
+
+static void write_state(const char *state) {
+  if (!state_file) return;
+  char tmp[512];
+  snprintf(tmp, sizeof tmp, "%s.tmp", state_file);
+  FILE *f = fopen(tmp, "w");
+  if (!f) return;
+  fprintf(f, "%s\n", state);
+  fclose(f);
+  rename(tmp, state_file); /* atomic: readers never see a half-written file */
+}
 
 static double now_ms(void) {
   struct timespec ts;
@@ -97,6 +114,10 @@ static int write_all(const unsigned char *p, size_t n) {
 int main(void) {
   logf = fopen("/proc/1/fd/1", "w");
   if (!logf) logf = stderr;
+
+  state_file = getenv("PCM_METER_STATE_FILE");
+  if (state_file && !*state_file) state_file = NULL;
+  write_state("idle");
 
   int pipe_sz = fcntl(STDOUT_FILENO, F_GETPIPE_SZ);
   logmsg("ready: block %d bytes, output pipe %d bytes (%.0f ms)", BLOCK, pipe_sz,
@@ -168,6 +189,7 @@ int main(void) {
       double gap = last_in > 0 ? t - last_in : 0;
       if (!flowing) {
         flowing = 1;
+        write_state("playing");
         flow_start = t;
         flow_bytes = 0;
         logmsg("START audio flowing%s", last_in > 0 ? "" : " (first)");
@@ -206,6 +228,7 @@ int main(void) {
       last_in = now_ms();
     } else if (flowing && t - last_in >= IDLE_MS) {
       flowing = 0;
+      write_state("idle");
       double secs = (last_in - flow_start) / 1000;
       logmsg("STOP audio stopped (%.1f s flowed, librespot rate %.2fx realtime)", secs,
              secs > 0 ? flow_bytes / BYTES_PER_MS / (last_in - flow_start) : 0.0);
@@ -225,6 +248,7 @@ int main(void) {
       win_stalls = win_low = win_dry = win_silences = 0;
     }
   }
+  write_state("idle");
   logmsg("exit: input closed or snapserver gone");
   return 0;
 }

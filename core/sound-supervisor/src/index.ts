@@ -1,6 +1,5 @@
 import * as cote from 'cote'
-import axios from 'axios'
-import * as http from 'http'
+import { promises as fs } from 'fs'
 import BalenaAudio from 'balena-audio'
 import SoundAPI from './SoundAPI'
 import SoundConfig from './SoundConfig'
@@ -65,21 +64,23 @@ async function getElectionAudio(): Promise<BalenaAudio> {
 //
 // Normally every source feeds the balena-sound.input null sink, which only reports
 // RUNNING while something writes to it. In direct mode (SOUND_DIRECT, single-core
-// devices) sources bypass PulseAudio and write straight into snapserver, so ask
-// snapserver instead: a stream reports 'playing' only while its source has data.
-const snapserverAgent: http.Agent = new http.Agent({ keepAlive: true, maxSockets: 1 })
-
+// devices) sources bypass PulseAudio and write straight into snapserver. There
+// pcm-meter, between librespot and snapserver, writes "playing"/"idle" to a shared
+// file on each start/stop, and the election reads that.
+//
+// Not snapserver's JSON-RPC: Server.GetStatus every 4s made snapclient hard-resync
+// (an audible ~150 ms jump) every 4-8s on a Pi Zero. Reading the file costs nothing
+// on the audio path.
 async function readLocalPlayback(): Promise<boolean> {
   if (constants.direct) {
-    const response = await axios.post(
-      `http://localhost:${constants.multiroom.snapserverHttpPort}/jsonrpc`,
-      { id: 1, jsonrpc: '2.0', method: 'Server.GetStatus' },
-      // Reuse one connection: a fresh one every 4s made snapserver log
-      // "Connection reset by peer" each time the probe hung up.
-      { timeout: 3000, httpAgent: snapserverAgent }
-    )
-    const streams: any[] = response.data?.result?.server?.streams ?? []
-    return streams.some((stream: any) => stream.status === 'playing')
+    try {
+      const state = await fs.readFile(constants.multiroom.playbackStateFile, 'utf8')
+      return state.trim() === 'playing'
+    } catch (error) {
+      // No file yet: multiroom-server has not started, so nothing is playing here.
+      if ((<any>error)?.code === 'ENOENT') return false
+      throw error
+    }
   }
 
   const audio: BalenaAudio = await getElectionAudio()

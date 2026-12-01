@@ -17,7 +17,7 @@
  *   STATS       summary every STATS_S seconds while playing
  *
  * Event lines carry CPU busy %, CPU pressure (PSI) and the top processes over the
- * last second when /proc shows host processes (pid: host).
+ * last few seconds when /proc shows host processes (pid: host).
  */
 #define _GNU_SOURCE
 #include <ctype.h>
@@ -34,6 +34,7 @@
 #define HWSTALL_MS 60
 #define STATS_S 30
 #define MAXPROC 1024
+#define SNAP_MS 5000            /* process scan interval, for "top" on events */
 
 static double now_ms(void) {
   struct timespec ts;
@@ -107,6 +108,7 @@ static double psi_avg10(void) {
 struct proc { int pid; unsigned long long ticks; char name[24]; };
 static struct proc snap[MAXPROC];
 static int nsnap;
+static double snap_t; /* when snap was taken */
 
 static int read_procs(struct proc *out, int max) {
   DIR *d = opendir("/proc");
@@ -154,10 +156,12 @@ static void top_procs(char *out, size_t n) {
   }
   out[0] = 0;
   long hz = sysconf(_SC_CLK_TCK);
+  double secs = (now_ms() - snap_t) / 1000.0;
+  if (secs < 0.1) secs = 0.1;
   for (int k = 0; k < 3 && best[k].i >= 0; k++) {
     char part[64];
-    snprintf(part, sizeof part, "%s%s %ld%%", k ? ", " : "", cur[best[k].i].name,
-             best[k].d * 100 / (hz > 0 ? hz : 100));
+    snprintf(part, sizeof part, "%s%s %.0f%%", k ? ", " : "", cur[best[k].i].name,
+             best[k].d * 100.0 / (hz > 0 ? hz : 100) / secs);
     strncat(out, part, n - strlen(out) - 1);
   }
 }
@@ -166,7 +170,7 @@ static double last_ctx = -1e9;
 static const char *context(double t, int with_top) {
   static char buf[256];
   char top[160] = "";
-  if (with_top && t - last_ctx > 2000) { top_procs(top, sizeof top); last_ctx = t; }
+  if (with_top && t - last_ctx > SNAP_MS) { top_procs(top, sizeof top); last_ctx = t; }
   char psi[32] = "";
   double p = psi_avg10();
   if (p >= 0) snprintf(psi, sizeof psi, " psi10 %.1f", p);
@@ -194,7 +198,7 @@ int main(int argc, char **argv) {
   double low_since = 0;
   long low_min = 0;
 
-  double stats_t = now_ms(), cpu_t = 0, snap_t = 0, next = now_ms();
+  double stats_t = now_ms(), cpu_t = 0, next = now_ms();
   long win_min_delay = -1, win_xrun = 0, win_restart = 0, win_low = 0, win_late = 0;
   double win_max_late = 0;
   int playing_seen = 0;
@@ -204,16 +208,22 @@ int main(int argc, char **argv) {
   for (;;) {
     next += TICK_MS;
     double t = now_ms();
+    double late = 0;
     if (next > t) {
       struct timespec ts = {0, (long)((next - t) * 1e6)};
       nanosleep(&ts, NULL);
+      t = now_ms();
+      /* Only sleep overshoot counts: the scheduler kept us waiting. Time spent on our
+       * own work (e.g. the process scan) is not CPU starvation. */
+      late = t - next;
+    } else {
+      next = t; /* behind because of our own work: resync */
     }
-    t = now_ms();
-    double late = t - next;
-    if (late >= TICK_MS) next = t; /* behind: resync rather than burst-catch-up */
+    if (late >= TICK_MS) next = t; /* resync rather than burst-catch-up */
 
     if (t - cpu_t >= 1000) { cpu_sample(); cpu_t = t; }
-    if (t - snap_t >= 1000) { nsnap = read_procs(snap, MAXPROC); snap_t = now_ms(); }
+    /* The /proc scan is the watcher's main cost on a Pi Zero: every SNAP_MS only. */
+    if (t - snap_t >= SNAP_MS) { nsnap = read_procs(snap, MAXPROC); snap_t = now_ms(); }
 
     if (read_file(status_path, buf, sizeof buf) <= 0) continue;
 

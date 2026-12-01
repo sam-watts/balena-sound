@@ -37,8 +37,10 @@ if [[ -n "$SOUND_DIRECT" ]]; then
   # Must be a name from `snapclient -l`: snapclient looks it up in that list rather
   # than handing it to ALSA. sysdefault:CARD=<id> is a plug device on the card.
   SOUND_SNAPCLIENT_SOUNDCARD=${SOUND_SNAPCLIENT_SOUNDCARD:-sysdefault:CARD=dac}
-  # SOUND_SNAPCLIENT_ALSA_PARAMS: snapclient ALSA options, e.g.
-  # "buffer_time=250,fragments=5". Empty = snapclient's default (80 ms, 4 fragments).
+  # SOUND_SNAPCLIENT_ALSA_PARAMS: snapclient ALSA options. snapclient's default card
+  # buffer is 80 ms; on a Pi Zero it drained to 36 ms under load, close to an XRUN.
+  # 250 ms (5 x 50 ms periods) stays above 140 ms. Set to "" for snapclient's default.
+  SOUND_SNAPCLIENT_ALSA_PARAMS=${SOUND_SNAPCLIENT_ALSA_PARAMS-buffer_time=250,fragments=5}
   SOUNDCARD_ARGS=(--player "alsa${SOUND_SNAPCLIENT_ALSA_PARAMS:+:$SOUND_SNAPCLIENT_ALSA_PARAMS}" --soundcard "$SOUND_SNAPCLIENT_SOUNDCARD")
   echo "- Direct mode: playing to ALSA device $SOUND_SNAPCLIENT_SOUNDCARD"
   # Dropout instrumentation: "[alsa]" lines in this container's log. Off with

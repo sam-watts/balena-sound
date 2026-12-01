@@ -5,6 +5,13 @@ SOUND_SUPERVISOR_PORT=${SOUND_SUPERVISOR_PORT:-80}
 SOUND_SUPERVISOR="${SOUND_SUPERVISOR:-$(ip route | awk '/default / { print $3 }'):$SOUND_SUPERVISOR_PORT}"
 while ! curl --silent --output /dev/null "$SOUND_SUPERVISOR/ping"; do sleep 5; echo "Waiting for sound supervisor to start at $SOUND_SUPERVISOR"; done
 
+# Playback state for the sound-supervisor's election, written by pcm-meter on each
+# start/stop (see pcm-meter.c). Reset here so a stale "playing" never survives a
+# restart, including the exit below when multi-room is off.
+export PCM_METER_STATE_FILE=${PCM_METER_STATE_FILE:-/run/sound-state/playback}
+mkdir -p "$(dirname "$PCM_METER_STATE_FILE")"
+echo idle > "$PCM_METER_STATE_FILE"
+
 MODE=$(curl --silent "$SOUND_SUPERVISOR/mode" || true)
 if [[ "$MODE" != "MULTI_ROOM" ]]; then
   echo "Multi-room server disabled in mode '$MODE'. Exiting..."

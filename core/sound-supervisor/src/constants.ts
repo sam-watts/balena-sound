@@ -40,7 +40,7 @@ export const constants = {
     // itself, so it only lapses once the other device goes quiet.
     deferToPlayingMaster: (checkInt(process.env.SOUND_MULTIROOM_DEFER) ?? 90) * 1000,
     // snapserver JSON-RPC port, used to read stream status in direct mode
-    snapserverHttpPort: checkInt(process.env.SOUND_SNAPSERVER_HTTP_PORT) ?? 1780
+    playbackStateFile: process.env.SOUND_PLAYBACK_STATE_FILE ?? '/run/sound-state/playback',
   },
   volume: checkInt(process.env.SOUND_VOLUME) ?? 75,
   inputSink: process.env.SOUND_INPUT_SINK ?? 'balena-sound.input',

@@ -22,6 +22,8 @@ version: "2"
 
 volumes:
   spotifycache:
+  # Playback state from pcm-meter (multiroom-server) for the sound-supervisor's election.
+  soundstate:
 
 services:
   audio:
@@ -47,6 +49,8 @@ services:
     devices:
       - "/dev/gpiomem:/dev/gpiomem"
       - "/dev/mem:/dev/mem"
+    volumes:
+      - soundstate:/run/sound-state
     environment:
       DBUS_SYSTEM_BUS_ADDRESS: unix:path=/host/run/dbus/system_bus_socket
       SOUND_DIRECT: "1"
@@ -63,6 +67,7 @@ services:
     network_mode: host
     volumes:
       - spotifycache:/var/cache/raspotify
+      - soundstate:/run/sound-state
     environment:
       SOUND_SUPERVISOR: localhost:80
 
