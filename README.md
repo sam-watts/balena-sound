@@ -8,6 +8,25 @@
 - **Multi-room synchronous playing**: Play perfectly synchronized audio on multiple devices all over your place.
 - **Extended DAC support**: Upgrade your audio quality with one of our supported DACs
 
+## This fork: lean Pi Zero build
+
+`docker-compose.yml` on this branch is tuned for a single-core Raspberry Pi Zero, playing Spotify through a DAC, as a multiroom master or client. The full multi-plugin stack, used on Pi 4s, lives on the `fix-multiroom` branch.
+
+**What changed, and why**
+
+- **Lean stack.** Only `audio`, `sound-supervisor` and `multiroom-server`/`-client` run, all on the host network; snapserver launches librespot 0.8 itself. On a bridge network, balena-engine-proxy copied every audio sample at about 30% CPU. Services that exited cleanly also got stuck in restart loops (`restart: on-failure` now). Bluetooth, AirPlay and hostname were dropped.
+- **Multiroom on a Zero.** `SOUND_MULTIROOM_ALLOW_SERVER` lifts the raspberry-pi master blacklist. Snapcast uses the `pcm` codec, so the Zero never encodes or decodes FLAC.
+- **Direct mode (`SOUND_DIRECT=1`).** PulseAudio is taken out of the audio path. The chain is `librespot → pcm-meter → snapserver (pipe) → snapclient → ALSA dac`. snapclient uses a 250 ms / 5 fragment ALSA buffer (`SOUND_SNAPCLIENT_ALSA_PARAMS`), which avoids underruns.
+- **Master election without polling snapserver.** Calling snapserver's JSON-RPC every 4 s caused snapclient hard resyncs, heard as brief jumps. pcm-meter now writes `playing`/`idle` to `/run/sound-state/playback`, and the supervisor reads that file instead.
+- **Clean skips and seeks.** After a skip or seek, librespot restarts slower than real time for 1–5 s. snapserver filled the shortfall with silence, so the result sounded garbled. `pcm-meter` is a small jitter buffer: after a gap it holds output until 1 s of audio is buffered (`PCM_METER_PRIME_MS`), giving one clean pause. In steady state it adds no latency.
+- **No more long pauses on quiet passages.** On the Zero's ARM11 VFP, denormal floats trap to the kernel. In quiet audio this pushed librespot below real time. librespot now runs with `LD_PRELOAD=libftz.so`, which sets flush-to-zero.
+- **Boot splash stopped.** balenaOS leaves `plymouthd` running in containers, where it used about 5% CPU forever. The supervisor stops it on every start. Set `SOUND_KEEP_BOOT_SPLASH=1` to keep it.
+- **Instrumentation.** These write to the container logs (set `SOUND_ALSA_WATCH=0` to disable alsa-watch):
+  - `pcm-meter` logs `GAP`/`START`/`STOP` and 30 s `STATS` for the pipe into snapserver.
+  - `alsa-watch` (multiroom-client) logs ALSA XRUNs, low buffer levels and scheduler stalls, with the busiest processes at the time.
+
+**Known limits:** a deploy or container restart costs about a minute of choppy audio while Node starts on one core. The image also reboots daily at 20:00 (sound-supervisor cron).
+
 ## Setup and configuration
 
 Running this app is as simple as deploying it to a balenaCloud fleet. You can do it in just one click by using the button below:
