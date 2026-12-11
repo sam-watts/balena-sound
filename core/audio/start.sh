@@ -114,6 +114,17 @@ fi
 grep "balena-sound.input.monitor" "$CONFIG_FILE" | sed -n 's/.*\(sink=[^ ]*\).*/\1/p' > /tmp/balena-sound-input-sink
 grep "balena-sound.output.monitor" "$CONFIG_FILE" | sed -n 's/.*\(sink=[^ ]*\).*/\1/p' > /tmp/balena-sound-output-sink
 
+# Cheaper resampling for single-core devices (Pi Zero, or SOUND_LOW_CPU_RESAMPLER=1).
+# module-loopback resamples continuously to track clock drift, so the resampler runs
+# even for 44.1 kHz-in, 44.1 kHz-out. speex-fixed-1 is integer-only (the Zero has no
+# fast float path) and still clean; faster devices keep PulseAudio's default.
+if [[ "$BALENA_DEVICE_TYPE" == "raspberry-pi" || -n "$SOUND_LOW_CPU_RESAMPLER" ]]; then
+  mkdir -p /etc/pulse/daemon.conf.d
+  printf '%s\n' 'resample-method = speex-fixed-1' 'default-sample-rate = 44100' 'avoid-resampling = yes' \
+    > /etc/pulse/daemon.conf.d/90-low-cpu.conf
+  echo "Low-CPU resampler: speex-fixed-1"
+fi
+
 # Run PulseAudio in background (same binary as before, no --start) so we can run the latency watcher.
 # Shell stays PID 1; trap forwards SIGTERM/SIGINT to PulseAudio for clean shutdown.
 pulseaudio &

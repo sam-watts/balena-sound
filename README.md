@@ -8,13 +8,21 @@
 - **Multi-room synchronous playing**: Play perfectly synchronized audio on multiple devices all over your place.
 - **Extended DAC support**: Upgrade your audio quality with one of our supported DACs
 
-## This fork: lean Pi Zero build
+## This fork: lean Pi Zero build alongside the full stack
 
-`docker-compose.yml` on this branch is tuned for a single-core Raspberry Pi Zero, playing Spotify through a DAC, as a multiroom master or client. The full multi-plugin stack, used on Pi 4s, lives on the `fix-multiroom` branch.
+The compose file to use depends on the device type. `docker-compose.yml` is the full stack, for Pi 3/4 and others. `docker-compose.pi-zero.yml` is a lean build for a single-core Raspberry Pi Zero: it plays Spotify through a DAC, as a multiroom master or client. balena can't pick a compose file per device type, so deploy with the script, which checks the fleet's device type and pushes the right file:
+
+```sh
+just deploy g_sam_watts/home_audio          # Pi 4 fleet -> docker-compose.yml
+just deploy-zero --draft --note "..."       # raspberry-pi fleet -> docker-compose.pi-zero.yml
+scripts/deploy.sh <fleet> [balena push options]
+```
+
+A plain `balena push` always uses the full `docker-compose.yml`. The shared code only changes behaviour when `SOUND_DIRECT=1` (set in the Pi Zero compose file) or when the device type is `raspberry-pi`. On a Pi 4, the codec and boot-splash changes below still apply.
 
 **What changed, and why**
 
-- **Lean stack.** Only `audio`, `sound-supervisor` and `multiroom-server`/`-client` run, all on the host network; snapserver launches librespot 0.8 itself. On a bridge network, balena-engine-proxy copied every audio sample at about 30% CPU. Services that exited cleanly also got stuck in restart loops (`restart: on-failure` now). Bluetooth, AirPlay and hostname were dropped.
+- **Lean stack.** Only `audio`, `sound-supervisor` and `multiroom-server`/`-client` run, all on the host network; snapserver launches librespot 0.8 itself. On a bridge network, balena-engine-proxy copied every audio sample at about 30% CPU. Services that exited cleanly also got stuck in restart loops (`restart: on-failure` now). Bluetooth, AirPlay and hostname were dropped. On `raspberry-pi`, PulseAudio uses the integer `speex-fixed-1` resampler.
 - **Multiroom on a Zero.** `SOUND_MULTIROOM_ALLOW_SERVER` lifts the raspberry-pi master blacklist. Snapcast uses the `pcm` codec, so the Zero never encodes or decodes FLAC.
 - **Direct mode (`SOUND_DIRECT=1`).** PulseAudio is taken out of the audio path. The chain is `librespot → pcm-meter → snapserver (pipe) → snapclient → ALSA dac`. snapclient uses a 250 ms / 5 fragment ALSA buffer (`SOUND_SNAPCLIENT_ALSA_PARAMS`), which avoids underruns.
 - **Master election without polling snapserver.** Calling snapserver's JSON-RPC every 4 s caused snapclient hard resyncs, heard as brief jumps. pcm-meter now writes `playing`/`idle` to `/run/sound-state/playback`, and the supervisor reads that file instead.
